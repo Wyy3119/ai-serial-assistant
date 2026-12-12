@@ -36,8 +36,8 @@
     <section class="left-col">
       <div class="kpi-grid">
         <div class="kpi-card">
-          <span class="kpi-label">已采集日志</span>
-          <strong class="kpi-value" id="kpiLines">0</strong>
+          <span class="kpi-label">环形缓冲 / 累计</span>
+          <strong class="kpi-value" id="kpiLines">0 / 0</strong>
         </div>
         <div class="kpi-card">
           <span class="kpi-label">异常告警</span>
@@ -93,6 +93,26 @@
     </section>
 
     <section class="right-col">
+      <div class="panel">
+        <div class="panel-header">
+          <h2>🧪 自动化回归测试引擎（确定性断言）</h2>
+          <div class="panel-tools">
+            <label class="chk-label" title="在模拟模式下随机注入超时/欠压故障，验证断言拦截能力">
+              <input type="checkbox" id="chkSimFault" /> 注入压测故障
+            </label>
+            <button id="btnRunRegression" class="btn btn-sm btn-accent">▶ 运行回归测试</button>
+          </div>
+        </div>
+        <div class="reg-summary" id="regSummary">
+          <span>通过率: <strong id="regPassRate">--</strong></span>
+          <span>P95 耗时: <strong id="regP95">-- ms</strong></span>
+          <span>状态: <strong id="regStatus">未运行</strong></span>
+        </div>
+        <div id="regList" class="reg-list">
+          <p class="empty-hint">点击「▶ 运行回归测试」，将按顺序下发 4 项硬件用例并校验响应超时、电压下限与数值范围。</p>
+        </div>
+      </div>
+
       <div class="panel">
         <div class="panel-header">
           <h2>🚨 实时异常预检</h2>

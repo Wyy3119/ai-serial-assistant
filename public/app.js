@@ -1,5 +1,8 @@
+const MAX_LOG_BUFFER = 500;
+
 const state = {
   logs: [],
+  totalSeenLogs: 0,
   tempSeries: [],
   voltSeries: [],
   hrSeries: [],
@@ -9,6 +12,8 @@ const state = {
   serialPort: null,
   serialReader: null,
   lastReportMd: '',
+  lastRegression: null,
+  pendingWaiter: null,
 };
 
 const els = {
@@ -19,6 +24,12 @@ const els = {
   btnLoadSample: document.getElementById('btnLoadSample'),
   fileInput: document.getElementById('fileInput'),
   btnSettings: document.getElementById('btnSettings'),
+  chkSimFault: document.getElementById('chkSimFault'),
+  btnRunRegression: document.getElementById('btnRunRegression'),
+  regPassRate: document.getElementById('regPassRate'),
+  regP95: document.getElementById('regP95'),
+  regStatus: document.getElementById('regStatus'),
+  regList: document.getElementById('regList'),
   btnInjectFault: document.getElementById('btnInjectFault'),
   btnClearLog: document.getElementById('btnClearLog'),
   cmdInput: document.getElementById('cmdInput'),
@@ -62,21 +73,29 @@ function classifyLine(line) {
 function appendLog(line) {
   const trimmed = line.trim();
   if (!trimmed) return;
+  state.totalSeenLogs += 1;
   state.logs.push(trimmed);
+  if (state.logs.length > MAX_LOG_BUFFER) {
+    state.logs.shift();
+  }
 
   const div = document.createElement('div');
   div.className = `log-line ${classifyLine(trimmed)}`;
   div.textContent = trimmed;
   els.logViewer.appendChild(div);
-  if (els.logViewer.children.length > 500) {
+  if (els.logViewer.children.length > MAX_LOG_BUFFER) {
     els.logViewer.removeChild(els.logViewer.firstChild);
   }
   els.logViewer.scrollTop = els.logViewer.scrollHeight;
 
   parseTelemetry(trimmed);
-  detectLiveAnomaly(trimmed, state.logs.length);
+  detectLiveAnomaly(trimmed, state.totalSeenLogs);
   updateKpis();
   drawWaveforms();
+
+  if (state.pendingWaiter) {
+    state.pendingWaiter(trimmed);
+  }
 }
 
 function parseTelemetry(line) {
@@ -170,7 +189,7 @@ function renderAnomalies() {
 }
 
 function updateKpis() {
-  els.kpiLines.textContent = state.logs.length;
+  els.kpiLines.textContent = `${state.logs.length} / ${state.totalSeenLogs}`;
   els.kpiAnomalies.textContent = state.anomalies.length;
   if (state.logs.length > 0 && state.anomalies.length === 0) {
     els.preStatusPill.textContent = '运行正常';
@@ -216,6 +235,7 @@ function drawWaveforms() {
 
 function clearAll() {
   state.logs = [];
+  state.totalSeenLogs = 0;
   state.tempSeries = [];
   state.voltSeries = [];
   state.hrSeries = [];
@@ -291,21 +311,153 @@ async function connectWebSerial() {
   }
 }
 
-async function sendCommand() {
-  const cmd = els.cmdInput.value.trim();
-  if (!cmd) return;
-  els.cmdInput.value = '';
+async function sendRawCommand(cmd) {
   appendLog(`[${nowStamp()}] [TX] ${cmd}`);
-
   if (state.serialPort && state.serialPort.writable) {
     const writer = state.serialPort.writable.getWriter();
     await writer.write(new TextEncoder().encode(cmd + '\r\n'));
     writer.releaseLock();
-  } else {
-    setTimeout(() => {
-      appendLog(`[${nowStamp()}] [INFO] SIM_ACK: 已执行指令 "${cmd}" -> OK`);
-    }, 150);
+    return;
   }
+
+  const fault = els.chkSimFault.checked;
+  const delay = cmd === 'READ_HR' && fault ? 1750 : 90 + Math.floor(Math.random() * 120);
+  setTimeout(() => {
+    if (cmd === 'AT+STATUS') {
+      appendLog(`[${nowStamp()}] [INFO] SYS_OK: STM32F407 vcc:3.31`);
+    } else if (cmd === 'READ_HR') {
+      const hr = 75 + Math.floor(Math.random() * 6);
+      appendLog(`[${nowStamp()}] [DATA] hr:${hr} spo2:98 vcc:3.29 lat:${delay}`);
+    } else if (cmd === 'CHECK_CHG') {
+      if (fault) {
+        appendLog(`[${nowStamp()}] [ERR] POWER: vcc:2.82 chg_err: charge LED off!`);
+      } else {
+        appendLog(`[${nowStamp()}] [INFO] CHG_OK: vcc:3.32 charging=normal`);
+      }
+    } else if (cmd === 'READ_TEMP') {
+      appendLog(`[${nowStamp()}] [DATA] temp:26.8 vcc:3.30`);
+    } else {
+      appendLog(`[${nowStamp()}] [INFO] SIM_ACK: 已执行指令 "${cmd}" -> OK`);
+    }
+  }, delay);
+}
+
+async function sendCommand() {
+  const cmd = els.cmdInput.value.trim();
+  if (!cmd) return;
+  els.cmdInput.value = '';
+  await sendRawCommand(cmd);
+}
+
+const REGRESSION_SUITE = [
+  {
+    id: 'TC-01',
+    name: '串口心跳与系统状态',
+    cmd: 'AT+STATUS',
+    timeoutMs: 600,
+    assertFn: (line) => {
+      if (!/(SYS_OK|OK)/i.test(line)) return '未收到预期 SYS_OK 响应';
+      const v = line.match(/vcc[:=]\s*([-+]?\d+(?:\.\d+)?)/i);
+      if (v && parseFloat(v[1]) < 3.0) return `供电电压过低 (${v[1]}V < 3.0V)`;
+      return null;
+    },
+  },
+  {
+    id: 'TC-02',
+    name: '心率血氧非阻塞采样',
+    cmd: 'READ_HR',
+    timeoutMs: 1500,
+    assertFn: (line) => {
+      if (!/hr[:=]\s*\d+/i.test(line)) return '未返回心率字段 hr:';
+      const l = line.match(/lat[:=]\s*(\d+)/i);
+      if (l && parseInt(l[1], 10) > 1500) return `采样耗时超限 (${l[1]}ms > 1500ms)`;
+      return null;
+    },
+  },
+  {
+    id: 'TC-03',
+    name: '充放电与供电稳定性',
+    cmd: 'CHECK_CHG',
+    timeoutMs: 800,
+    assertFn: (line) => {
+      if (/chg_err|brownout/i.test(line)) return '检测到充放电/欠压异常';
+      const v = line.match(/vcc[:=]\s*([-+]?\d+(?:\.\d+)?)/i);
+      if (v && parseFloat(v[1]) < 3.05) return `供电跌落 (${v[1]}V < 3.05V)`;
+      return null;
+    },
+  },
+  {
+    id: 'TC-04',
+    name: '温度传感器区间校验',
+    cmd: 'READ_TEMP',
+    timeoutMs: 800,
+    assertFn: (line) => {
+      const t = line.match(/temp[:=]\s*([-+]?\d+(?:\.\d+)?)/i);
+      if (!t) return '未返回温度字段 temp:';
+      const val = parseFloat(t[1]);
+      if (val < -10 || val > 65) return `温度超出合理范围 (${val}°C)`;
+      return null;
+    },
+  },
+];
+
+function waitForMatchingLine(tc) {
+  return new Promise((resolve) => {
+    const start = performance.now();
+    const timer = setTimeout(() => {
+      state.pendingWaiter = null;
+      resolve({ status: 'FAIL', elapsedMs: tc.timeoutMs, reason: `响应超时 (>${tc.timeoutMs}ms)` });
+    }, tc.timeoutMs);
+
+    state.pendingWaiter = (line) => {
+      if (/\[TX\]/.test(line)) return;
+      const errReason = tc.assertFn(line);
+      clearTimeout(timer);
+      state.pendingWaiter = null;
+      const elapsedMs = Math.round(performance.now() - start);
+      if (errReason) {
+        resolve({ status: 'FAIL', elapsedMs, reason: errReason });
+      } else {
+        resolve({ status: 'PASS', elapsedMs, reason: '' });
+      }
+    };
+  });
+}
+
+async function runRegressionSuite() {
+  els.btnRunRegression.disabled = true;
+  els.regStatus.textContent = '执行中...';
+  els.regList.innerHTML = '';
+
+  const results = [];
+  for (const tc of REGRESSION_SUITE) {
+    const waitPromise = waitForMatchingLine(tc);
+    await sendRawCommand(tc.cmd);
+    const res = await waitPromise;
+    results.push({ id: tc.id, name: tc.name, ...res });
+
+    const item = document.createElement('div');
+    item.className = `reg-item ${res.status === 'FAIL' ? 'fail' : ''}`;
+    item.innerHTML = `
+      <div>
+        <strong>${tc.id} ${tc.name}</strong>
+        <div style="color:var(--muted)">${res.reason ? res.reason : `断言通过 · 耗时 ${res.elapsedMs}ms`}</div>
+      </div>
+      <span class="reg-badge">${res.status}</span>`;
+    els.regList.appendChild(item);
+  }
+
+  const passed = results.filter((r) => r.status === 'PASS').length;
+  const failed = results.length - passed;
+  const passRate = Math.round((passed / results.length) * 100);
+  const sortedLat = results.map((r) => r.elapsedMs).sort((a, b) => a - b);
+  const p95Ms = sortedLat[Math.min(sortedLat.length - 1, Math.ceil(sortedLat.length * 0.95) - 1)] || 0;
+
+  state.lastRegression = { total: results.length, passed, failed, passRate, p95Ms, results };
+  els.regPassRate.textContent = `${passRate}% (${passed}/${results.length})`;
+  els.regP95.textContent = `${p95Ms} ms`;
+  els.regStatus.textContent = failed === 0 ? '✅ 全部通过' : `⚠️ ${failed} 项失败`;
+  els.btnRunRegression.disabled = false;
 }
 
 async function loadSampleLogs() {
@@ -333,8 +485,9 @@ async function runAnalysis() {
         deviceInfo: {
           name: els.deviceName.value.trim(),
           baudRate: els.baudRate.value,
-          duration: `${state.logs.length} 条采样`,
+          duration: `缓冲 ${state.logs.length} 条 / 累计 ${state.totalSeenLogs} 条`,
         },
+        regression: state.lastRegression,
         baseUrl: localStorage.getItem('ai_base_url') || '',
         model: localStorage.getItem('ai_model') || '',
         apiKey: localStorage.getItem('ai_api_key') || '',
@@ -364,6 +517,7 @@ els.btnClearLog.addEventListener('click', clearAll);
 els.btnSendCmd.addEventListener('click', sendCommand);
 els.cmdInput.addEventListener('keydown', (e) => e.key === 'Enter' && sendCommand());
 els.btnAnalyze.addEventListener('click', runAnalysis);
+els.btnRunRegression.addEventListener('click', runRegressionSuite);
 
 document.querySelectorAll('.quick-cmd').forEach((btn) => {
   btn.addEventListener('click', () => {

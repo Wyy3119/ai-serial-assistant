@@ -136,11 +136,12 @@ function analyzeHardwareLogs(logsText) {
   };
 }
 
-function buildLocalReport(preAnalysis, deviceInfo) {
+function buildLocalReport(preAnalysis, deviceInfo, regression) {
   const name = deviceInfo?.name || 'STM32/ESP32 硬件测试样机';
   const baud = deviceInfo?.baudRate || '115200';
   const duration = deviceInfo?.duration || '实时采样';
-  const passed = preAnalysis.anomalyCount === 0;
+  const regFailed = regression && regression.failed > 0;
+  const passed = preAnalysis.anomalyCount === 0 && !regFailed;
 
   const lines = [
     `# 硬件整机串口调试与测试报告`,
@@ -177,6 +178,18 @@ function buildLocalReport(preAnalysis, deviceInfo) {
     lines.push(`- 暂未解析到标准 \`temp=\` / \`vcc=\` 数值字段，建议按 \`temp:25.4 vcc:3.30\` 格式输出串口日志。`);
   }
 
+  if (regression && regression.total > 0) {
+    lines.push(
+      ``,
+      `## 1.5 自动化回归测试断言结果`,
+      `- **执行用例**：${regression.total} 项（通过 ${regression.passed} / 失败 ${regression.failed}，通过率 **${regression.passRate}%**）`,
+      `- **P95 响应耗时**：\`${regression.p95Ms} ms\``,
+      ...(regression.results || []).map(
+        (r) => `- \`${r.id}\` ${r.name}：**${r.status}**（耗时 ${r.elapsedMs}ms${r.reason ? `，原因：${r.reason}` : ''}）`
+      )
+    );
+  }
+
   lines.push(``, `## 2. 异常事件与根因排查建议`);
   if (preAnalysis.anomalies.length === 0) {
     lines.push(`本次采样未检测到总线超时、电源跌落或复位告警，硬件通信链路稳定。`);
@@ -203,22 +216,23 @@ function buildLocalReport(preAnalysis, deviceInfo) {
   };
 }
 
-async function callAiModel({ logs, preAnalysis, deviceInfo, apiKey, baseUrl, model }) {
+async function callAiModel({ logs, preAnalysis, deviceInfo, regression, apiKey, baseUrl, model }) {
   const endpoint = `${(baseUrl || 'https://api.deepseek.com/v1').replace(/\/+$/, '')}/chat/completions`;
   const systemPrompt = [
     '你是一位资深的嵌入式硬件测试工程师与故障诊断专家。',
-    '请根据提供的串口日志片段和本地预分析统计，输出一份专业、结构清晰的 Markdown《硬件整机测试与故障诊断报告》（测试人：陈越）。',
-    '要求包含：1) 测试概览与结论；2) 关键指标统计分析（温湿度/电压/心率血氧/采样耗时）；3) 异常根因定位（重点排查：充放电模块引脚接线与电阻电容焊接短路、串口波特率匹配、I2C/SPI 总线冲突、心率血氧模块采样阻塞）；4) 具体可执行的万用表（蜂鸣档测短路/电压档）/示波器排查步骤。',
+    '请根据提供的串口日志片段、自动化回归测试断言结果和本地预分析统计，输出一份专业、结构清晰的 Markdown《硬件整机测试与故障诊断报告》（测试人：陈越）。',
+    '要求包含：1) 测试概览与结论；2) 自动化回归断言结果与 P95 耗时分析；3) 关键指标统计分析（温湿度/电压/心率血氧/采样耗时）；4) 异常与失败用例根因定位（重点排查：充放电模块引脚接线与电阻电容焊接短路、串口波特率匹配、I2C/SPI 总线冲突、心率血氧模块采样阻塞）；5) 具体可执行的万用表（蜂鸣档测短路/电压档）/示波器排查步骤。',
   ].join('\n');
 
   const userPrompt = [
     `被测设备：${deviceInfo?.name || 'STM32/ESP32 样机'}，波特率：${deviceInfo?.baudRate || 115200}`,
+    regression && regression.total > 0 ? `自动化回归测试结果：${JSON.stringify(regression, null, 2)}` : '',
     `本地预分析统计：${JSON.stringify(preAnalysis, null, 2)}`,
     `最新串口日志（最多截取最后 120 行）：`,
     '```log',
     logs.split(/\r?\n/).slice(-120).join('\n'),
     '```',
-  ].join('\n\n');
+  ].filter(Boolean).join('\n\n');
 
   const response = await fetch(endpoint, {
     method: 'POST',
@@ -305,12 +319,13 @@ const server = http.createServer(async (req, res) => {
           logs,
           preAnalysis,
           deviceInfo: body.deviceInfo,
+          regression: body.regression,
           apiKey: body.apiKey.trim(),
           baseUrl: body.baseUrl,
           model: body.model,
         });
       } else {
-        result = buildLocalReport(preAnalysis, body.deviceInfo);
+        result = buildLocalReport(preAnalysis, body.deviceInfo, body.regression);
       }
 
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
