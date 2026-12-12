@@ -2,6 +2,7 @@ const state = {
   logs: [],
   tempSeries: [],
   voltSeries: [],
+  hrSeries: [],
   anomalies: [],
   simTimer: null,
   simTick: 0,
@@ -28,6 +29,7 @@ const els = {
   kpiAnomalies: document.getElementById('kpiAnomalies'),
   kpiTemp: document.getElementById('kpiTemp'),
   kpiVolt: document.getElementById('kpiVolt'),
+  kpiHr: document.getElementById('kpiHr'),
   preStatusPill: document.getElementById('preStatusPill'),
   anomalyList: document.getElementById('anomalyList'),
   deviceName: document.getElementById('deviceName'),
@@ -80,6 +82,8 @@ function appendLog(line) {
 function parseTelemetry(line) {
   const tMatch = line.match(/temp[:=]\s*([-+]?\d+(?:\.\d+)?)/i);
   const vMatch = line.match(/(?:vcc|volt|vbat)[:=]\s*([-+]?\d+(?:\.\d+)?)/i);
+  const hMatch = line.match(/hr[:=]\s*(\d+(?:\.\d+)?)/i);
+  const sMatch = line.match(/spo2[:=]\s*(\d+(?:\.\d+)?)/i);
   if (tMatch) {
     const val = parseFloat(tMatch[1]);
     state.tempSeries.push(val);
@@ -93,12 +97,23 @@ function parseTelemetry(line) {
     els.kpiVolt.textContent = `${val.toFixed(2)} V`;
     els.kpiVolt.classList.toggle('danger', val < 3.0);
   }
+  if (hMatch || sMatch) {
+    if (hMatch) {
+      const hr = parseFloat(hMatch[1]);
+      state.hrSeries.push(hr);
+      if (state.hrSeries.length > 60) state.hrSeries.shift();
+    }
+    const hrTxt = hMatch ? `${Math.round(parseFloat(hMatch[1]))}` : '--';
+    const spTxt = sMatch ? `${Math.round(parseFloat(sMatch[1]))}%` : '--%';
+    els.kpiHr.textContent = `${hrTxt} / ${spTxt}`;
+  }
 }
 
 function detectLiveAnomaly(line, lineNo) {
   const rules = [
-    { re: /I2C.*(timeout|nack|err|fail)/i, title: 'I2C 通信超时/NACK', high: true, tip: '建议检查 SDA/SCL 上拉电阻及总线电平' },
-    { re: /(brownout|undervoltage|vcc\s*drop)/i, title: '电源欠压告警', high: true, tip: '建议示波器抓拍负载切换瞬间的 VCC 跌落波形' },
+    { re: /I2C.*(timeout|nack|err|fail)/i, title: 'I2C 通信超时/NACK', high: true, tip: '建议检查 SDA/SCL 上拉电阻及多外设地址冲突' },
+    { re: /UART.*(frame|overrun|err)|[\uFFFD]{3,}/i, title: '疑似波特率选错/帧错误', high: true, tip: '请核对单片机与串口工具波特率是否一致（9600/115200）' },
+    { re: /(brownout|undervoltage|vcc\s*drop|chg.*(err|off|fail))/i, title: '电源/充放电模块异常', high: true, tip: '检查充放电模块引脚接线，并用万用表蜂鸣档测电容电阻是否短路' },
     { re: /(wdt|watchdog|reset|hardfault)/i, title: 'MCU 看门狗/异常复位', high: true, tip: '排查电源瞬间跌落或固件阻塞' },
   ];
   for (const r of rules) {
@@ -107,6 +122,18 @@ function detectLiveAnomaly(line, lineNo) {
       renderAnomalies();
       return;
     }
+  }
+  const latMatch = line.match(/(?:lat|delay|cost_ms|ms)[:=]\s*(\d+(?:\.\d+)?)/i);
+  if (latMatch && parseFloat(latMatch[1]) > 1500) {
+    state.anomalies.unshift({
+      lineNo,
+      title: `心率/血氧检测耗时过长 (${latMatch[1]}ms)`,
+      high: false,
+      tip: '建议优化传感器非阻塞采样或检查 I2C 速率',
+      raw: line,
+    });
+    renderAnomalies();
+    return;
   }
   const vMatch = line.match(/(?:vcc|volt)[:=]\s*([-+]?\d+(?:\.\d+)?)/i);
   if (vMatch && parseFloat(vMatch[1]) < 3.0) {
@@ -184,16 +211,19 @@ function drawWaveforms() {
 
   plotSeries(state.tempSeries, 15, 55, '#38bdf8');
   plotSeries(state.voltSeries, 2.5, 3.6, '#34d399');
+  plotSeries(state.hrSeries, 45, 130, '#f472b6');
 }
 
 function clearAll() {
   state.logs = [];
   state.tempSeries = [];
   state.voltSeries = [];
+  state.hrSeries = [];
   state.anomalies = [];
   els.logViewer.innerHTML = '';
   els.kpiTemp.textContent = '-- °C';
   els.kpiVolt.textContent = '-- V';
+  els.kpiHr.textContent = '-- / --%';
   els.kpiVolt.classList.remove('danger');
   updateKpis();
   renderAnomalies();
@@ -216,14 +246,17 @@ function toggleSimulator() {
     state.simTick += 1;
     const temp = (26 + Math.sin(state.simTick * 0.25) * 1.8 + (Math.random() - 0.5) * 0.4).toFixed(1);
     const vcc = (3.30 + (Math.random() - 0.5) * 0.04).toFixed(2);
-    const lat = Math.floor(10 + Math.random() * 6);
-    appendLog(`[${nowStamp()}] [DATA] temp:${temp} hum:50.5 vcc:${vcc} lat:${lat}`);
+    const hr = Math.round(74 + Math.sin(state.simTick * 0.3) * 4);
+    const spo2 = Math.round(98 + (Math.random() > 0.7 ? 1 : 0));
+    const lat = Math.floor(110 + Math.random() * 40);
+    appendLog(`[${nowStamp()}] [DATA] temp:${temp} hr:${hr} spo2:${spo2} vcc:${vcc} lat:${lat}`);
   }, 700);
 }
 
 function injectFault() {
-  appendLog(`[${nowStamp()}] [WARN] I2C1: SHT30 read timeout (NACK on addr 0x44), retrying...`);
-  appendLog(`[${nowStamp()}] [ERR] POWER: vcc:2.82 brownout warning detected during servo peak!`);
+  appendLog(`[${nowStamp()}] [WARN] UART:  frame error detected (check baud rate 9600 vs 115200)`);
+  appendLog(`[${nowStamp()}] [WARN] MAX30102: hr:78 spo2:97 vcc:3.25 lat:1920 (sampling slow)`);
+  appendLog(`[${nowStamp()}] [ERR] POWER: vcc:2.82 chg_err: charge LED off, check pin & R/C short!`);
   appendLog(`[${nowStamp()}] [ERR] SYS: WDT reset triggered, cause=0x04`);
 }
 
@@ -331,6 +364,13 @@ els.btnClearLog.addEventListener('click', clearAll);
 els.btnSendCmd.addEventListener('click', sendCommand);
 els.cmdInput.addEventListener('keydown', (e) => e.key === 'Enter' && sendCommand());
 els.btnAnalyze.addEventListener('click', runAnalysis);
+
+document.querySelectorAll('.quick-cmd').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    els.cmdInput.value = btn.dataset.cmd || '';
+    sendCommand();
+  });
+});
 
 els.fileInput.addEventListener('change', async (e) => {
   const file = e.target.files?.[0];

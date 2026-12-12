@@ -22,13 +22,15 @@ function analyzeHardwareLogs(logsText) {
   const anomalies = [];
   const temps = [];
   const volts = [];
+  const hrs = [];
+  const spo2s = [];
   const latencies = [];
 
   const errorPatterns = [
-    { regex: /I2C.*(timeout|nack|err|fail)/i, type: 'I2C 通信异常', severity: 'HIGH', hint: '检查 SDA/SCL 上拉电阻（建议 4.7kΩ）、总线死锁或从机供电稳定性' },
+    { regex: /I2C.*(timeout|nack|err|fail)/i, type: 'I2C 通信异常', severity: 'HIGH', hint: '检查 SDA/SCL 上拉电阻（建议 4.7kΩ）、多外设并发地址冲突或从机供电稳定性' },
     { regex: /SPI.*(timeout|err|fail|crc)/i, type: 'SPI 通信异常', severity: 'HIGH', hint: '检查片选 CS 时序、时钟极性 (CPOL/CPHA) 及高频走线串扰' },
-    { regex: /UART.*(frame|overrun|parity|err)/i, type: 'UART 帧/波特率异常', severity: 'MEDIUM', hint: '核对双方波特率偏差、晶振精度及 RX/TX 接触稳定性' },
-    { regex: /(brownout|undervoltage|vcc\s*drop|low\s*bat)/i, type: '电源欠压/跌落告警', severity: 'HIGH', hint: '使用示波器抓取上电与大负载切换瞬间的电源纹波，检查 LDO/DCDC 带载能力与去耦电容' },
+    { regex: /UART.*(frame|overrun|parity|err)|[\uFFFD]{3,}/i, type: 'UART 帧错误/疑似波特率选错', severity: 'MEDIUM', hint: '检测到帧错误或乱码字符，请核对串口助手与单片机波特率是否一致（常见 9600 / 115200 / 921600）' },
+    { regex: /(brownout|undervoltage|vcc\s*drop|low\s*bat|chg.*(err|off|fail))/i, type: '电源/充放电模块异常', severity: 'HIGH', hint: '排查充放电模块引脚定义是否接反；用万用表蜂鸣档测电容/电阻两端是否焊接短路，再用示波器抓负载切换瞬间 VCC 纹波' },
     { regex: /(watchdog|wdt|reset|hardfault|panic)/i, type: 'MCU 异常复位/看门狗触发', severity: 'CRITICAL', hint: '排查堆栈溢出、指针越界、中断阻塞或电源瞬间跌落导致的复位' },
     { regex: /(checksum|crc|packet\s*loss|drop)/i, type: '数据校验/丢包异常', severity: 'MEDIUM', hint: '检查通信链路干扰、缓冲区溢出或 DMA 接收配置' },
   ];
@@ -76,9 +78,39 @@ function analyzeHardwareLogs(logsText) {
       }
     }
 
-    const latMatch = line.match(/(?:lat|delay|ms)[:=]\s*(\d+(?:\.\d+)?)/i);
+    const hrMatch = line.match(/hr[:=]\s*(\d+(?:\.\d+)?)/i);
+    if (hrMatch) {
+      const val = parseFloat(hrMatch[1]);
+      hrs.push(val);
+      if (val > 140 || (val > 0 && val < 45)) {
+        anomalies.push({
+          line: idx + 1,
+          type: '心率读数异常波动',
+          severity: 'MEDIUM',
+          raw: line.trim(),
+          hint: `检测到心率 ${val} bpm 超出常规静息范围，请检查传感器贴合度或滤波算法`,
+        });
+      }
+    }
+
+    const spo2Match = line.match(/spo2[:=]\s*(\d+(?:\.\d+)?)/i);
+    if (spo2Match) {
+      spo2s.push(parseFloat(spo2Match[1]));
+    }
+
+    const latMatch = line.match(/(?:lat|delay|cost_ms|ms)[:=]\s*(\d+(?:\.\d+)?)/i);
     if (latMatch) {
-      latencies.push(parseFloat(latMatch[1]));
+      const lat = parseFloat(latMatch[1]);
+      latencies.push(lat);
+      if (lat > 1500) {
+        anomalies.push({
+          line: idx + 1,
+          type: '传感器检测耗时过长',
+          severity: 'MEDIUM',
+          raw: line.trim(),
+          hint: `单次采样耗时 ${lat}ms（>1500ms），常见于心率/血氧模块积分时间过长或 I2C 等待阻塞，建议优化非阻塞状态机采样`,
+        });
+      }
     }
   });
 
@@ -97,6 +129,8 @@ function analyzeHardwareLogs(logsText) {
     stats: {
       temperature: calcStats(temps),
       voltage: calcStats(volts),
+      heartRate: calcStats(hrs),
+      spo2: calcStats(spo2s),
       latency: calcStats(latencies),
     },
   };
@@ -126,6 +160,18 @@ function buildLocalReport(preAnalysis, deviceInfo) {
   if (preAnalysis.stats.voltage) {
     const v = preAnalysis.stats.voltage;
     lines.push(`- **供电电压 (V)**：最小 \`${v.min}\` / 最大 \`${v.max}\` / 平均 \`${v.avg}\`（样本数 ${v.count}）`);
+  }
+  if (preAnalysis.stats.heartRate) {
+    const hr = preAnalysis.stats.heartRate;
+    lines.push(`- **心率 (bpm)**：最小 \`${hr.min}\` / 最大 \`${hr.max}\` / 平均 \`${hr.avg}\`（样本数 ${hr.count}）`);
+  }
+  if (preAnalysis.stats.spo2) {
+    const sp = preAnalysis.stats.spo2;
+    lines.push(`- **血氧 (%)**：最小 \`${sp.min}\` / 最大 \`${sp.max}\` / 平均 \`${sp.avg}\`（样本数 ${sp.count}）`);
+  }
+  if (preAnalysis.stats.latency) {
+    const l = preAnalysis.stats.latency;
+    lines.push(`- **模块采样耗时 (ms)**：最小 \`${l.min}\` / 最大 \`${l.max}\` / 平均 \`${l.avg}\`（样本数 ${l.count}）`);
   }
   if (!preAnalysis.stats.temperature && !preAnalysis.stats.voltage) {
     lines.push(`- 暂未解析到标准 \`temp=\` / \`vcc=\` 数值字段，建议按 \`temp:25.4 vcc:3.30\` 格式输出串口日志。`);
@@ -161,8 +207,8 @@ async function callAiModel({ logs, preAnalysis, deviceInfo, apiKey, baseUrl, mod
   const endpoint = `${(baseUrl || 'https://api.deepseek.com/v1').replace(/\/+$/, '')}/chat/completions`;
   const systemPrompt = [
     '你是一位资深的嵌入式硬件测试工程师与故障诊断专家。',
-    '请根据提供的串口日志片段和本地预分析统计，输出一份专业、结构清晰的 Markdown《硬件整机测试与故障诊断报告》。',
-    '要求包含：1) 测试概览与结论；2) 关键指标统计分析；3) 异常根因定位（结合电路/电源/I2C/SPI/UART/MCU复位等硬件常识）；4) 具体可执行的示波器/万用表/代码排查步骤。',
+    '请根据提供的串口日志片段和本地预分析统计，输出一份专业、结构清晰的 Markdown《硬件整机测试与故障诊断报告》（测试人：陈越）。',
+    '要求包含：1) 测试概览与结论；2) 关键指标统计分析（温湿度/电压/心率血氧/采样耗时）；3) 异常根因定位（重点排查：充放电模块引脚接线与电阻电容焊接短路、串口波特率匹配、I2C/SPI 总线冲突、心率血氧模块采样阻塞）；4) 具体可执行的万用表（蜂鸣档测短路/电压档）/示波器排查步骤。',
   ].join('\n');
 
   const userPrompt = [
@@ -226,18 +272,17 @@ function readJsonBody(req) {
   });
 }
 
-const SAMPLE_LOGS = `[18:01:01.102] [INFO] SYS_INIT: STM32F407 + SHT30 + MPU6050 ready, baud=115200
-[18:01:02.105] [DATA] temp:26.4 hum:51.2 vcc:3.31 lat:12
-[18:01:03.108] [DATA] temp:26.5 hum:51.0 vcc:3.30 lat:11
-[18:01:04.110] [DATA] temp:26.6 hum:50.8 vcc:3.29 lat:13
+const SAMPLE_LOGS = `[18:01:01.102] [INFO] SYS_INIT: STM32F407 + SHT30 + MAX30102 ready, baud=115200
+[18:01:02.105] [DATA] temp:26.4 hr:74 spo2:98 vcc:3.31 lat:120
+[18:01:03.108] [DATA] temp:26.5 hr:76 spo2:98 vcc:3.30 lat:115
+[18:01:04.110] [DATA] temp:26.6 hr:75 spo2:99 vcc:3.29 lat:130
 [18:01:05.115] [WARN] I2C1: SHT30 read timeout (NACK on addr 0x44), retrying...
-[18:01:05.320] [DATA] temp:26.5 hum:51.1 vcc:3.28 lat:45
-[18:01:06.118] [DATA] temp:28.1 hum:49.9 vcc:3.18 lat:15
-[18:01:07.120] [ERR] POWER: vcc:2.84 brownout warning detected during servo peak!
+[18:01:06.980] [WARN] MAX30102: hr:78 spo2:97 vcc:3.26 lat:1860 (sampling slow)
+[18:01:07.120] [ERR] POWER: vcc:2.84 chg_err: charge LED off, brownout warning detected!
 [18:01:07.450] [ERR] SYS: WDT reset triggered, cause=0x04
 [18:01:08.500] [INFO] SYS_INIT: Reboot complete, resuming telemetry
-[18:01:09.505] [DATA] temp:27.2 hum:50.4 vcc:3.30 lat:12
-[18:01:10.508] [DATA] temp:27.0 hum:50.6 vcc:3.31 lat:11`;
+[18:01:09.505] [DATA] temp:27.2 hr:75 spo2:98 vcc:3.30 lat:118
+[18:01:10.508] [DATA] temp:27.0 hr:74 spo2:99 vcc:3.31 lat:112`;
 
 const server = http.createServer(async (req, res) => {
   const urlPath = (req.url || '/').split('?')[0];

@@ -51,14 +51,19 @@
           <span class="kpi-label">供电电压 (VCC)</span>
           <strong class="kpi-value" id="kpiVolt">-- V</strong>
         </div>
+        <div class="kpi-card">
+          <span class="kpi-label">心率 / 血氧</span>
+          <strong class="kpi-value" id="kpiHr">-- / --%</strong>
+        </div>
       </div>
 
       <div class="panel">
         <div class="panel-header">
-          <h2>📈 实时遥测波形（温度 / 供电电压）</h2>
+          <h2>📈 实时遥测波形（温度 / 电压 / 心率）</h2>
           <div class="legend">
             <span class="leg-item"><i class="dot temp"></i>温度 (°C)</span>
             <span class="leg-item"><i class="dot volt"></i>电压 (V)</span>
+            <span class="leg-item"><i class="dot hr"></i>心率 (bpm)</span>
           </div>
         </div>
         <canvas id="waveCanvas" width="820" height="220"></canvas>
@@ -73,6 +78,13 @@
           </div>
         </div>
         <div id="logViewer" class="log-viewer"></div>
+        <div class="quick-cmds">
+          <span>快捷指令：</span>
+          <button class="btn btn-sm quick-cmd" data-cmd="AT+STATUS">AT+STATUS</button>
+          <button class="btn btn-sm quick-cmd" data-cmd="READ_HR">读取心率血氧</button>
+          <button class="btn btn-sm quick-cmd" data-cmd="CHECK_CHG">检查充放电引脚</button>
+          <button class="btn btn-sm quick-cmd" data-cmd="RST">软件复位</button>
+        </div>
         <div class="send-bar">
           <input type="text" id="cmdInput" placeholder="发送串口指令（如: AT+STATUS 或 RST）..." />
           <button id="btnSendCmd" class="btn btn-primary">发送</button>

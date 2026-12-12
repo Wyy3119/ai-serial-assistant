@@ -118,8 +118,11 @@ select, input[type="text"], input[type="password"] {
 
 .kpi-grid {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(5, 1fr);
   gap: 10px;
+}
+@media (max-width: 720px) {
+  .kpi-grid { grid-template-columns: repeat(2, 1fr); }
 }
 
 .kpi-card {
@@ -165,6 +168,17 @@ select, input[type="text"], input[type="password"] {
 .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
 .dot.temp { background: #38bdf8; }
 .dot.volt { background: #34d399; }
+.dot.hr { background: #f472b6; }
+
+.quick-cmds {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
 
 #waveCanvas {
   width: 100%;
