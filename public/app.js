@@ -182,6 +182,7 @@ function renderAnomalies() {
       (a) => `
       <div class="anomaly-item ${a.high ? 'high' : ''}">
         <strong>#${a.lineNo} ${a.title}</strong>
+        <div class="anomaly-raw">${a.raw.replace(/</g, '&lt;')}</div>
         <small>${a.tip}</small>
       </div>`
     )

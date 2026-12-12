@@ -246,7 +246,7 @@ select, input[type="text"], input[type="password"] {
 }
 
 .reg-list {
-  max-height: 155px;
+  max-height: 220px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -289,7 +289,14 @@ select, input[type="text"], input[type="password"] {
 }
 .anomaly-item.high { border-left-color: var(--danger); }
 .anomaly-item strong { display: block; margin-bottom: 3px; }
-.anomaly-item small { color: var(--muted); display: block; }
+.anomaly-raw {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: #fca5a5;
+  margin-bottom: 3px;
+  word-break: break-all;
+}
+.anomaly-item small { color: #cbd5e1; display: block; }
 
 .device-meta {
   display: flex;
