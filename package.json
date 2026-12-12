@@ -1,0 +1,18 @@
+{
+  "name": "ai-serial-assistant",
+  "version": "1.0.0",
+  "description": "AI-powered Hardware Serial Debugger, Real-time Waveform Monitor & Automated Test Report Generator",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "keywords": [
+    "hardware-testing",
+    "serial-monitor",
+    "stm32",
+    "esp32",
+    "ai-diagnostics",
+    "web-serial"
+  ],
+  "license": "MIT"
+}

@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI 硬件串口调试与测试报告助手</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="badge-dot" id="connDot"></span>
+      <div>
+        <h1>AI 硬件串口调试 &amp; 测试报告助手</h1>
+        <p class="subtitle">Web Serial 直连 · 实时波形监控 · AI 异常诊断 · 一键生成整机测试报告</p>
+      </div>
+    </div>
+    <div class="actions">
+      <select id="baudRate" title="波特率">
+        <option value="115200" selected>115200 bps</option>
+        <option value="9600">9600 bps</option>
+        <option value="921600">921600 bps</option>
+      </select>
+      <button id="btnConnectSerial" class="btn btn-primary">🔌 连接真实串口</button>
+      <button id="btnToggleSim" class="btn btn-accent">▶ 启动硬件模拟</button>
+      <button id="btnLoadSample" class="btn">📄 导入示例日志</button>
+      <label class="btn file-btn">
+        📂 打开日志文件
+        <input type="file" id="fileInput" accept=".txt,.log,.csv" hidden />
+      </label>
+      <button id="btnSettings" class="btn">⚙️ AI 设置</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="left-col">
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <span class="kpi-label">已采集日志</span>
+          <strong class="kpi-value" id="kpiLines">0</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">异常告警</span>
+          <strong class="kpi-value warn" id="kpiAnomalies">0</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">当前温度</span>
+          <strong class="kpi-value" id="kpiTemp">-- °C</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">供电电压 (VCC)</span>
+          <strong class="kpi-value" id="kpiVolt">-- V</strong>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <h2>📈 实时遥测波形（温度 / 供电电压）</h2>
+          <div class="legend">
+            <span class="leg-item"><i class="dot temp"></i>温度 (°C)</span>
+            <span class="leg-item"><i class="dot volt"></i>电压 (V)</span>
+          </div>
+        </div>
+        <canvas id="waveCanvas" width="820" height="220"></canvas>
+      </div>
+
+      <div class="panel terminal-panel">
+        <div class="panel-header">
+          <h2>💻 串口数据监视器</h2>
+          <div class="panel-tools">
+            <button id="btnInjectFault" class="btn btn-sm btn-warn" title="在模拟模式下注入一次欠压与 I2C 超时故障">⚡ 注入异常测试</button>
+            <button id="btnClearLog" class="btn btn-sm">清空</button>
+          </div>
+        </div>
+        <div id="logViewer" class="log-viewer"></div>
+        <div class="send-bar">
+          <input type="text" id="cmdInput" placeholder="发送串口指令（如: AT+STATUS 或 RST）..." />
+          <button id="btnSendCmd" class="btn btn-primary">发送</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="right-col">
+      <div class="panel">
+        <div class="panel-header">
+          <h2>🚨 实时异常预检</h2>
+          <span class="pill" id="preStatusPill">等待数据</span>
+        </div>
+        <div id="anomalyList" class="anomaly-list">
+          <p class="empty-hint">暂无异常。你可以点击顶部「▶ 启动硬件模拟」或「📄 导入示例日志」体验。</p>
+        </div>
+      </div>
+
+      <div class="panel report-panel">
+        <div class="panel-header">
+          <h2>🤖 AI 诊断与整机测试报告</h2>
+          <div class="panel-tools">
+            <button id="btnAnalyze" class="btn btn-primary">✨ 一键生成报告</button>
+            <button id="btnCopyReport" class="btn btn-sm" disabled>复制</button>
+            <button id="btnExportMd" class="btn btn-sm" disabled>导出 .md</button>
+          </div>
+        </div>
+        <div class="device-meta">
+          <input type="text" id="deviceName" value="STM32F407 + SHT30 环境监测样机" placeholder="被测设备名称" />
+          <span class="mode-tag" id="reportModeTag">本地规则引擎 / 支持接入大模型</span>
+        </div>
+        <div id="reportOutput" class="report-output">
+          <p class="empty-hint">采集或导入串口日志后，点击「✨ 一键生成报告」，即可自动完成硬件异常归因并生成规范的 Markdown 测试报告。</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="settingsModal" class="modal">
+    <form method="dialog" class="modal-box">
+      <h3>⚙️ AI 大模型接口配置（可选）</h3>
+      <p class="modal-desc">不填 API Key 也可使用内置本地硬件规则引擎；填入 DeepSeek / 通义千问 / OpenAI 兼容 Key 后可解锁深度 AI 故障推理。</p>
+      <label>
+        API Base URL
+        <input type="text" id="cfgBaseUrl" placeholder="https://api.deepseek.com/v1" />
+      </label>
+      <label>
+        模型名称 (Model)
+        <input type="text" id="cfgModel" placeholder="deepseek-chat" />
+      </label>
+      <label>
+        API Key（仅保存在本地浏览器）
+        <input type="password" id="cfgApiKey" placeholder="sk-..." />
+      </label>
+      <div class="modal-actions">
+        <button type="button" id="btnCancelCfg" class="btn">取消</button>
+        <button type="button" id="btnSaveCfg" class="btn btn-primary">保存设置</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="app.js"></script>
+</body>
+</html>

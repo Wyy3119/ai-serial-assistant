@@ -1,0 +1,373 @@
+const state = {
+  logs: [],
+  tempSeries: [],
+  voltSeries: [],
+  anomalies: [],
+  simTimer: null,
+  simTick: 0,
+  serialPort: null,
+  serialReader: null,
+  lastReportMd: '',
+};
+
+const els = {
+  connDot: document.getElementById('connDot'),
+  baudRate: document.getElementById('baudRate'),
+  btnConnectSerial: document.getElementById('btnConnectSerial'),
+  btnToggleSim: document.getElementById('btnToggleSim'),
+  btnLoadSample: document.getElementById('btnLoadSample'),
+  fileInput: document.getElementById('fileInput'),
+  btnSettings: document.getElementById('btnSettings'),
+  btnInjectFault: document.getElementById('btnInjectFault'),
+  btnClearLog: document.getElementById('btnClearLog'),
+  cmdInput: document.getElementById('cmdInput'),
+  btnSendCmd: document.getElementById('btnSendCmd'),
+  logViewer: document.getElementById('logViewer'),
+  waveCanvas: document.getElementById('waveCanvas'),
+  kpiLines: document.getElementById('kpiLines'),
+  kpiAnomalies: document.getElementById('kpiAnomalies'),
+  kpiTemp: document.getElementById('kpiTemp'),
+  kpiVolt: document.getElementById('kpiVolt'),
+  preStatusPill: document.getElementById('preStatusPill'),
+  anomalyList: document.getElementById('anomalyList'),
+  deviceName: document.getElementById('deviceName'),
+  reportModeTag: document.getElementById('reportModeTag'),
+  btnAnalyze: document.getElementById('btnAnalyze'),
+  btnCopyReport: document.getElementById('btnCopyReport'),
+  btnExportMd: document.getElementById('btnExportMd'),
+  reportOutput: document.getElementById('reportOutput'),
+  settingsModal: document.getElementById('settingsModal'),
+  cfgBaseUrl: document.getElementById('cfgBaseUrl'),
+  cfgModel: document.getElementById('cfgModel'),
+  cfgApiKey: document.getElementById('cfgApiKey'),
+  btnCancelCfg: document.getElementById('btnCancelCfg'),
+  btnSaveCfg: document.getElementById('btnSaveCfg'),
+};
+
+function nowStamp() {
+  const d = new Date();
+  return d.toTimeString().split(' ')[0] + '.' + String(d.getMilliseconds()).padStart(3, '0');
+}
+
+function classifyLine(line) {
+  if (/\[ERR\]|brownout|reset|hardfault|fail|nack/i.test(line)) return 'err';
+  if (/\[WARN\]|timeout|retry/i.test(line)) return 'warn';
+  if (/\[TX\]/i.test(line)) return 'tx';
+  if (/\[INFO\]/i.test(line)) return 'info';
+  return 'data';
+}
+
+function appendLog(line) {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  state.logs.push(trimmed);
+
+  const div = document.createElement('div');
+  div.className = `log-line ${classifyLine(trimmed)}`;
+  div.textContent = trimmed;
+  els.logViewer.appendChild(div);
+  if (els.logViewer.children.length > 500) {
+    els.logViewer.removeChild(els.logViewer.firstChild);
+  }
+  els.logViewer.scrollTop = els.logViewer.scrollHeight;
+
+  parseTelemetry(trimmed);
+  detectLiveAnomaly(trimmed, state.logs.length);
+  updateKpis();
+  drawWaveforms();
+}
+
+function parseTelemetry(line) {
+  const tMatch = line.match(/temp[:=]\s*([-+]?\d+(?:\.\d+)?)/i);
+  const vMatch = line.match(/(?:vcc|volt|vbat)[:=]\s*([-+]?\d+(?:\.\d+)?)/i);
+  if (tMatch) {
+    const val = parseFloat(tMatch[1]);
+    state.tempSeries.push(val);
+    if (state.tempSeries.length > 60) state.tempSeries.shift();
+    els.kpiTemp.textContent = `${val.toFixed(1)} °C`;
+  }
+  if (vMatch) {
+    const val = parseFloat(vMatch[1]);
+    state.voltSeries.push(val);
+    if (state.voltSeries.length > 60) state.voltSeries.shift();
+    els.kpiVolt.textContent = `${val.toFixed(2)} V`;
+    els.kpiVolt.classList.toggle('danger', val < 3.0);
+  }
+}
+
+function detectLiveAnomaly(line, lineNo) {
+  const rules = [
+    { re: /I2C.*(timeout|nack|err|fail)/i, title: 'I2C 通信超时/NACK', high: true, tip: '建议检查 SDA/SCL 上拉电阻及总线电平' },
+    { re: /(brownout|undervoltage|vcc\s*drop)/i, title: '电源欠压告警', high: true, tip: '建议示波器抓拍负载切换瞬间的 VCC 跌落波形' },
+    { re: /(wdt|watchdog|reset|hardfault)/i, title: 'MCU 看门狗/异常复位', high: true, tip: '排查电源瞬间跌落或固件阻塞' },
+  ];
+  for (const r of rules) {
+    if (r.re.test(line)) {
+      state.anomalies.unshift({ lineNo, title: r.title, high: r.high, tip: r.tip, raw: line });
+      renderAnomalies();
+      return;
+    }
+  }
+  const vMatch = line.match(/(?:vcc|volt)[:=]\s*([-+]?\d+(?:\.\d+)?)/i);
+  if (vMatch && parseFloat(vMatch[1]) < 3.0) {
+    state.anomalies.unshift({
+      lineNo,
+      title: `供电电压过低 (${vMatch[1]}V)`,
+      high: true,
+      tip: '电压低于 3.0V 阈值，可能触发 Brownout 复位',
+      raw: line,
+    });
+    renderAnomalies();
+  }
+}
+
+function renderAnomalies() {
+  if (state.anomalies.length === 0) {
+    els.anomalyList.innerHTML = '<p class="empty-hint">暂无异常告警。</p>';
+    els.preStatusPill.textContent = state.logs.length ? '运行正常' : '等待数据';
+    els.preStatusPill.className = state.logs.length ? 'pill ok' : 'pill';
+    return;
+  }
+  els.preStatusPill.textContent = `${state.anomalies.length} 处告警`;
+  els.preStatusPill.className = 'pill alert';
+  els.anomalyList.innerHTML = state.anomalies
+    .slice(0, 15)
+    .map(
+      (a) => `
+      <div class="anomaly-item ${a.high ? 'high' : ''}">
+        <strong>#${a.lineNo} ${a.title}</strong>
+        <small>${a.tip}</small>
+      </div>`
+    )
+    .join('');
+}
+
+function updateKpis() {
+  els.kpiLines.textContent = state.logs.length;
+  els.kpiAnomalies.textContent = state.anomalies.length;
+  if (state.logs.length > 0 && state.anomalies.length === 0) {
+    els.preStatusPill.textContent = '运行正常';
+    els.preStatusPill.className = 'pill ok';
+  }
+}
+
+function drawWaveforms() {
+  const canvas = els.waveCanvas;
+  const ctx = canvas.getContext('2d');
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+
+  ctx.strokeStyle = '#162038';
+  ctx.lineWidth = 1;
+  for (let y = 25; y < h; y += 38) {
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(w, y);
+    ctx.stroke();
+  }
+
+  const plotSeries = (arr, minVal, maxVal, color) => {
+    if (arr.length < 2) return;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    arr.forEach((val, idx) => {
+      const x = (idx / Math.max(arr.length - 1, 1)) * (w - 24) + 12;
+      const norm = Math.min(1, Math.max(0, (val - minVal) / (maxVal - minVal)));
+      const y = h - 18 - norm * (h - 36);
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  };
+
+  plotSeries(state.tempSeries, 15, 55, '#38bdf8');
+  plotSeries(state.voltSeries, 2.5, 3.6, '#34d399');
+}
+
+function clearAll() {
+  state.logs = [];
+  state.tempSeries = [];
+  state.voltSeries = [];
+  state.anomalies = [];
+  els.logViewer.innerHTML = '';
+  els.kpiTemp.textContent = '-- °C';
+  els.kpiVolt.textContent = '-- V';
+  els.kpiVolt.classList.remove('danger');
+  updateKpis();
+  renderAnomalies();
+  drawWaveforms();
+}
+
+function toggleSimulator() {
+  if (state.simTimer) {
+    clearInterval(state.simTimer);
+    state.simTimer = null;
+    els.btnToggleSim.textContent = '▶ 启动硬件模拟';
+    els.connDot.classList.remove('online');
+    return;
+  }
+  els.connDot.classList.add('online');
+  els.btnToggleSim.textContent = '⏹ 停止硬件模拟';
+  appendLog(`[${nowStamp()}] [INFO] SIM_READY: STM32F407 + SHT30 虚拟串口已连接 (${els.baudRate.value} bps)`);
+
+  state.simTimer = setInterval(() => {
+    state.simTick += 1;
+    const temp = (26 + Math.sin(state.simTick * 0.25) * 1.8 + (Math.random() - 0.5) * 0.4).toFixed(1);
+    const vcc = (3.30 + (Math.random() - 0.5) * 0.04).toFixed(2);
+    const lat = Math.floor(10 + Math.random() * 6);
+    appendLog(`[${nowStamp()}] [DATA] temp:${temp} hum:50.5 vcc:${vcc} lat:${lat}`);
+  }, 700);
+}
+
+function injectFault() {
+  appendLog(`[${nowStamp()}] [WARN] I2C1: SHT30 read timeout (NACK on addr 0x44), retrying...`);
+  appendLog(`[${nowStamp()}] [ERR] POWER: vcc:2.82 brownout warning detected during servo peak!`);
+  appendLog(`[${nowStamp()}] [ERR] SYS: WDT reset triggered, cause=0x04`);
+}
+
+async function connectWebSerial() {
+  if (!('serial' in navigator)) {
+    alert('当前浏览器不支持 Web Serial API，请使用 Chrome 或 Edge 浏览器（或先点击「启动硬件模拟」体验）。');
+    return;
+  }
+  try {
+    const port = await navigator.serial.requestPort();
+    await port.open({ baudRate: Number(els.baudRate.value) });
+    state.serialPort = port;
+    els.connDot.classList.add('online');
+    appendLog(`[${nowStamp()}] [INFO] SERIAL_OPEN: 已连接真实硬件串口 (${els.baudRate.value} bps)`);
+
+    const decoder = new TextDecoderStream();
+    port.readable.pipeTo(decoder.writable);
+    const reader = decoder.readable.getReader();
+    state.serialReader = reader;
+
+    let buffer = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += value;
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() || '';
+      lines.forEach((l) => appendLog(l));
+    }
+  } catch (err) {
+    appendLog(`[${nowStamp()}] [ERR] 串口连接失败: ${err.message}`);
+  }
+}
+
+async function sendCommand() {
+  const cmd = els.cmdInput.value.trim();
+  if (!cmd) return;
+  els.cmdInput.value = '';
+  appendLog(`[${nowStamp()}] [TX] ${cmd}`);
+
+  if (state.serialPort && state.serialPort.writable) {
+    const writer = state.serialPort.writable.getWriter();
+    await writer.write(new TextEncoder().encode(cmd + '\r\n'));
+    writer.releaseLock();
+  } else {
+    setTimeout(() => {
+      appendLog(`[${nowStamp()}] [INFO] SIM_ACK: 已执行指令 "${cmd}" -> OK`);
+    }, 150);
+  }
+}
+
+async function loadSampleLogs() {
+  clearAll();
+  const res = await fetch('/api/sample-logs');
+  const data = await res.json();
+  data.logs.split(/\r?\n/).forEach((line) => appendLog(line));
+}
+
+async function runAnalysis() {
+  if (state.logs.length === 0) {
+    alert('请先启动硬件模拟、连接串口或导入示例日志！');
+    return;
+  }
+  els.btnAnalyze.disabled = true;
+  els.btnAnalyze.textContent = '⏳ 正在分析...';
+  els.reportOutput.textContent = '正在分析硬件日志并生成整机测试报告，请稍候...';
+
+  try {
+    const res = await fetch('/api/analyze', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        logs: state.logs.join('\n'),
+        deviceInfo: {
+          name: els.deviceName.value.trim(),
+          baudRate: els.baudRate.value,
+          duration: `${state.logs.length} 条采样`,
+        },
+        baseUrl: localStorage.getItem('ai_base_url') || '',
+        model: localStorage.getItem('ai_model') || '',
+        apiKey: localStorage.getItem('ai_api_key') || '',
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || '分析失败');
+
+    state.lastReportMd = data.reportMarkdown;
+    els.reportOutput.textContent = data.reportMarkdown;
+    els.reportModeTag.textContent = data.mode === 'ai-llm' ? '✅ AI 大模型深度诊断' : '⚡ 本地硬件规则引擎';
+    els.btnCopyReport.disabled = false;
+    els.btnExportMd.disabled = false;
+  } catch (err) {
+    els.reportOutput.textContent = `生成报告失败：${err.message}`;
+  } finally {
+    els.btnAnalyze.disabled = false;
+    els.btnAnalyze.textContent = '✨ 一键生成报告';
+  }
+}
+
+els.btnToggleSim.addEventListener('click', toggleSimulator);
+els.btnConnectSerial.addEventListener('click', connectWebSerial);
+els.btnLoadSample.addEventListener('click', loadSampleLogs);
+els.btnInjectFault.addEventListener('click', injectFault);
+els.btnClearLog.addEventListener('click', clearAll);
+els.btnSendCmd.addEventListener('click', sendCommand);
+els.cmdInput.addEventListener('keydown', (e) => e.key === 'Enter' && sendCommand());
+els.btnAnalyze.addEventListener('click', runAnalysis);
+
+els.fileInput.addEventListener('change', async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  clearAll();
+  const text = await file.text();
+  text.split(/\r?\n/).forEach((line) => appendLog(line));
+});
+
+els.btnCopyReport.addEventListener('click', async () => {
+  if (!state.lastReportMd) return;
+  await navigator.clipboard.writeText(state.lastReportMd);
+  els.btnCopyReport.textContent = '已复制 ✓';
+  setTimeout(() => (els.btnCopyReport.textContent = '复制'), 1500);
+});
+
+els.btnExportMd.addEventListener('click', () => {
+  if (!state.lastReportMd) return;
+  const blob = new Blob([state.lastReportMd], { type: 'text/markdown;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `hardware-test-report-${Date.now()}.md`;
+  a.click();
+});
+
+els.btnSettings.addEventListener('click', () => {
+  els.cfgBaseUrl.value = localStorage.getItem('ai_base_url') || 'https://api.deepseek.com/v1';
+  els.cfgModel.value = localStorage.getItem('ai_model') || 'deepseek-chat';
+  els.cfgApiKey.value = localStorage.getItem('ai_api_key') || '';
+  els.settingsModal.showModal();
+});
+els.btnCancelCfg.addEventListener('click', () => els.settingsModal.close());
+els.btnSaveCfg.addEventListener('click', () => {
+  localStorage.setItem('ai_base_url', els.cfgBaseUrl.value.trim());
+  localStorage.setItem('ai_model', els.cfgModel.value.trim());
+  localStorage.setItem('ai_api_key', els.cfgApiKey.value.trim());
+  els.settingsModal.close();
+});
+
+drawWaveforms();
